@@ -1,0 +1,459 @@
+package cleverfind
+
+const IG_CAP: U64 = 4194304u64
+const R_SEARCHED: U64 = 192u64       // 1: the walk found a file to search
+const O_NODOT: U64 = 8192u64        // --no-ignore-dot: no .ignore or .rgignore
+const O_NOPARENT: U64 = 16384u64    // --no-ignore-parent: no ignore files above the search root
+const O_NOEXCLUDE: U64 = 32768u64   // --no-ignore-exclude
+const O_NOREQGIT: U64 = 131072u64   // --no-require-git: .gitignore outside a repository too
+const K_SKIP: U64 = 0u64
+const K_FILE: U64 = 1u64
+const K_DIR: U64 = 2u64
+
+
+const OBUF_CAP: U64 = 65536u64
+const ABS_CAP: U64 = 8192u64
+const MAX_DEPTH: U64 = 256u64
+
+// registers (U64 each, in Ctx.regs)
+const R_MATCHED: U64 = 24u64
+const R_IGEND: U64 = 32u64
+const R_ABSLEN: U64 = 40u64
+const R_DISPLEN: U64 = 48u64
+const R_OPTS: U64 = 72u64
+const R_ERR: U64 = 80u64
+const R_NTARGET: U64 = 88u64
+const R_DEEP: U64 = 104u64
+const R_OUTSIDE: U64 = 200u64        // 1: this walk's root is outside the working directory
+const R_GFLAGS: U64 = 168u64         // GF_*
+const R_MAXDEPTH: U64 = 176u64       // --max-depth + 1 (0: no limit)
+
+const O_HIDDEN: U64 = 1u64
+const O_NOIGNORE: U64 = 2u64
+
+const O_NULL: U64 = 1024u64         // --null
+
+const O_NOVCS: U64 = 4096u64        // --no-ignore-vcs: no .gitignore, exclude or global git ignore
+const O_NOGLOBAL: U64 = 65536u64    // --no-ignore-global
+
+// entry kinds
+
+inline fun wr64(b: &mut Bytes, at: U64, v: U64) {
+  if (at <= b.len && b.len - at >= 8u64) { b.storeLe64(at, v) }
+}
+
+data Ctx(val ig: Bytes, val abs: Bytes, val comps: Bytes, val disp: Bytes,
+  val tgt: Buf<Bytes>, val globalIg: Bytes, val regs: Bytes, val errs: Buf<Bytes>,
+  val globs: Bytes, val globsOut: Bytes)
+fun reg(cx: &Ctx, r: U64): U64 = rd64(cx.regs, r)
+fun setReg(cx: &mut Ctx, r: U64, v: U64) { wr64(cx.regs, r, v) }
+fun opt(cx: &Ctx, o: U64): Bool = (reg(cx, R_OPTS) & o) != 0u64
+
+fun flushOut(out: &mut Out, ob: &mut Bytes) {
+  val n = rd64(ob, 0u64)
+  if (n > 0u64 && n <= ob.len - 8u64) {
+    out.write(ob.sub(8u64, n))
+    ob.storeLe64(0u64, 0u64)
+  }
+}
+
+fun emit(out: &mut Out, ob: &mut Bytes, b: &Bytes) {
+  if (b.len >= 65536u64) {
+    flushOut(out, ob)
+    out.write(b)
+    return
+  }
+  var n = rd64(ob, 0u64)
+  if (n + b.len > OBUF_CAP) {
+    flushOut(out, ob)
+    n = 0u64
+  }
+  ob.sub(8u64 + n, b.len).copyFrom(b)
+  ob.storeLe64(0u64, n + b.len)
+}
+
+// The batch's bytes [a, a + n) to the output.
+
+fun emitByte(out: &mut Out, ob: &mut Bytes, c: U8) {
+  var n = rd64(ob, 0u64)
+  if (n + 1u64 > OBUF_CAP) {
+    flushOut(out, ob)
+    n = 0u64
+  }
+  ob[8u64 + n] = c
+  ob.storeLe64(0u64, n + 1u64)
+}
+
+fun pathProblem(fs: &mut Fs, path: &Bytes, named: Bool): Bytes {
+  if (fs.fileSizeCode(path) == fsFail - 1u64) { return (b": No such file or directory (os error 2)") }
+  if (fs.mtime(path) == fsFail) {
+    if (!named) { return Bytes() }
+    return (b": a symbolic link, which cleverfind does not follow")
+  }
+  b": cannot be opened"
+}
+
+fun cat(a: &Bytes, b: &Bytes): Bytes {
+  var o = Bytes.withCapacity(a.len + b.len)
+  o.append(a)
+  o.append(b)
+  o
+}
+
+fun loadIgnore(fs: &mut Fs, cx: &mut Ctx, name: &Bytes, depth: U64, kind: U64) {
+  val sz = fs.fileSizeCode(name)
+  if (sz >= fsFail - 1u64 || sz == 0u64 || sz > 16777216u64) { return }
+  val h = fs.open(name, 0u64)
+  if (h == 0u64) { return }
+  var text = Bytes.zeros(sz)
+  var got = 0u64
+  while (got < sz) decreases (sz - got) {
+    val r = fs.read(h, text.sub(got, sz - got))
+    if (r == 0u64 || r == fsFail) { break }
+    got = got + r
+  }
+  fs.close(h)
+  val e = parseIgnore(text.sub(0u64, got), cx.ig, reg(cx, R_IGEND), depth, kind)
+  setReg(cx, R_IGEND, e)
+}
+
+// Into an ancestor of the search root (or a walked directory): the path only.
+fun pushAbs(cx: &mut Ctx, nm: &Bytes, depth: U64): U64 {
+  val al = reg(cx, R_ABSLEN)
+  if (al + nm.len + 1u64 <= ABS_CAP && depth < MAX_DEPTH) {
+    cx.abs.sub(al, nm.len).copyFrom(nm)
+    cx.abs[al + nm.len] = 47u8
+    cx.comps.storeLe32(depth * 8u64, al.truncU32())
+    cx.comps.storeLe32(depth * 8u64 + 4u64, (al + nm.len).truncU32())
+    setReg(cx, R_ABSLEN, al + nm.len + 1u64)
+  }
+  al | (reg(cx, R_DISPLEN) << 32)
+}
+
+fun targetComp(cx: &Ctx, depth: U64): Bytes = if (depth < cx.tgt.len) { cx.tgt[depth].share() } else { Bytes() }
+
+fun deepDir(cx: &mut Ctx): U64 {
+  setReg(cx, R_DEEP, reg(cx, R_DEEP) + 1u64)
+  0u64
+}
+
+fun pathComps(p: &Bytes): Buf<Bytes> {
+  var cs = Buf<Bytes>()
+  var i = 0u64
+  while (i <= p.len) decreases (p.len + 1u64 - i) {
+    var j = i
+    while (j < p.len) decreases (p.len - j) {
+      if (p[j] == 47u8) { break }
+      j = j + 1u64
+    }
+    var c = Bytes.zeros(j - i)
+    c.copyFrom(p.sub(i, j - i))
+    if (c.len == 0u64 || c == b".") { }
+    else if (c == b"..") { if (cs.len > 0u64) { val x = cs.pop() } }
+    else { cs.push(c) }
+    i = j + 1u64
+  }
+  cs
+}
+
+fun joinComps(cs: &Buf<Bytes>, from: U64): Bytes {
+  var o = Bytes()
+  for (k in from until cs.len) {
+    if (k > from) { o.push(47u8) }
+    o.append(cs[k].share())
+  }
+  o
+}
+
+// A path argument from the root of the view: below the working directory unless absolute
+// (with CLEVER_ROOT=/ the view's root is the file system's).
+fun fullPath(p: &Bytes, cwd: &Bytes, atSlash: Bool): Bytes {
+  var full = Bytes()
+  if (atSlash && !(p.len > 0u64 && p[0] == 47u8)) {
+    full.append(cwd)
+    full.push(47u8)
+  }
+  full.append(p)
+  full
+}
+
+fun globLine(g: &Bytes): Bytes {
+  var t = Bytes()
+  if (g.len == 0u64) { return t }
+  val neg = g[0] == 33u8
+  val body = if (neg) { copyBytes(g.sub(1u64, g.len - 1u64)) } else { copyBytes(g) }
+  val alts = expandBraces(body)
+  for (k in 0u64 until alts.len) {
+    val a = alts[k].share()
+    if (!neg) { t.push(33u8) }
+    if (a.len > 0u64 && a[0] == 35u8) { t.push(92u8) }
+    t.append(a)
+    t.push(10u8)
+  }
+  t
+}
+
+// `x{a,b}y` as `xay`, `xby` (nested groups too); a glob with no group, or an unclosed one, as is.
+fun expandBraces(g: &Bytes): Buf<Bytes> {
+  var work = Buf<Bytes>()
+  work.push(copyBytes(g))
+  var done = Buf<Bytes>()
+  var fuel = 4096u64
+  while (work.len > 0u64 && fuel > 0u64) decreases (fuel) {
+    fuel = fuel - 1u64
+    val w = work[work.len - 1u64].share()
+    val popped = work.pop()
+    // the first `{` (not escaped) and its matching `}`
+    var open = w.len
+    var close = w.len
+    var depth = 0u64
+    var i = 0u64
+    while (i < w.len) decreases (w.len - i) {
+      val c = w[i]
+      if (c == 92u8) { i = i + 1u64 }
+      else if (c == 123u8) {
+        if (depth == 0u64 && open == w.len) { open = i }
+        depth = depth + 1u64
+      } else if (c == 125u8 && depth > 0u64) {
+        depth = depth - 1u64
+        if (depth == 0u64 && close == w.len) {
+          close = i
+          i = w.len
+        }
+      }
+      i = i + 1u64
+    }
+    if (open == w.len || close == w.len || done.len + work.len > 1024u64) {
+      done.push(w)
+    } else {
+      // split the group at its top-level commas
+      var a = open + 1u64
+      var d2 = 0u64
+      var j = open + 1u64
+      while (j <= close) decreases (close + 1u64 - j) {
+        val c = w[j]
+        if (c == 92u8 && j + 1u64 < close) { j = j + 1u64 }
+        else if (c == 123u8) { d2 = d2 + 1u64 }
+        else if (c == 125u8 && d2 > 0u64) { d2 = d2 - 1u64 }
+        else if ((c == 44u8 && d2 == 0u64) || j == close) {
+          var o = Bytes()
+          o.append(w.sub(0u64, open))
+          o.append(w.sub(a, j - a))
+          o.append(w.sub(close + 1u64, w.len - close - 1u64))
+          work.push(o)
+          a = j + 1u64
+        }
+        j = j + 1u64
+      }
+    }
+  }
+  // work was a stack: put the alternatives back in order
+  var r = Buf<Bytes>()
+  var n = done.len
+  while (n > 0u64) decreases (n) {
+    n = n - 1u64
+    r.push(done[n].share())
+  }
+  r
+}
+fun globWhitelists(g: &Bytes): Bool = g.len > 0u64 && g[0] != 33u8
+
+// Ignore lines parsed into a rule arena at `depth` (empty: none)
+fun rulesOf(text: &Bytes, depth: U64): Bytes {
+  if (text.len == 0u64) { return Bytes() }
+  var ar = Bytes.zeros(65536u64 + text.len * 16u64)
+  val e = parseIgnore(text, ar, 0u64, depth, K_GLOBAL)
+  copyBytes(ar.sub(0u64, e))
+}
+
+fun unanchoredLines(text: &Bytes): Bytes {
+  var o = Bytes()
+  var p = 0u64
+  while (p < text.len) decreases (text.len - p) {
+    val e = nextNl(text, p, text.len)
+    var b = p
+    if (b < e && text[b] == 33u8) { b = b + 1u64 }
+    if (b < e && text[b] == 92u8) { b = b + 1u64 }
+    val dstar = e >= b + 3u64 && text[b] == 42u8 && text[b + 1u64] == 42u8 && text[b + 2u64] == 47u8
+    val slash = e > b + 1u64 && findByteIn(text, b, e - 1u64, 47u8) < e - 1u64
+    if (dstar || !slash) {
+      o.append(text.sub(p, e - p))
+      o.push(10u8)
+    }
+    p = e + 1u64
+  }
+  o
+}
+
+fun parseNum(b: &Bytes): U64 {
+  var v = 0u64
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c < 48u8 || c > 57u8 || v > 100000u64) { return 0u64 }
+    v = v * 10u64 + (c - 48u8).toU64()
+  }
+  v
+}
+
+fun usage(o: &mut Out) {
+  o.println(b"cleverfind [-g GLOB] [-j N] [-0] [--hidden] [--no-ignore] [--max-depth N] [PATH ...]")
+}
+
+@limits(heap = 8192 MiB)
+suspend fun main(io: Io): U8 {
+  val (out, err, inp, fs0, clock, rng, net, args) = io
+  var fs = fs0
+  var opts = 0u64
+  var tasks = parseNum(args.env(b"CLEVER_THREADS") ?: Bytes())
+  var paths = Buf<Bytes>()
+  var globText = Bytes()
+  var globWl = false
+  var maxDepth = 0u64
+  var i = 0u64
+  var dashdash = false
+  while (i < args.len()) decreases (args.len() - i) {
+    val a = args.bytes(i)
+    i = i + 1u64
+    if (!dashdash && a.len > 1u64 && a[0] == 45u8) {
+      if (a == b"--") { dashdash = true }
+      else if (a == b"--help" || a == b"-h") { usage(out); return 0u8 }
+      else if (a == b"--hidden") { opts = opts | O_HIDDEN }
+      else if (a == b"--no-ignore") { opts = opts | O_NOIGNORE }
+      else if (a == b"-0" || a == b"--null") { opts = opts | O_NULL }
+      else if (a == b"-g" || a == b"--glob" || a == b"-j" || a == b"--max-depth") {
+        if (i >= args.len()) { usage(err); return 2u8 }
+        val v = args.bytes(i)
+        i = i + 1u64
+        if (a == b"-g" || a == b"--glob") {
+          globText.append(globLine(v))
+          if (globWhitelists(v)) { globWl = true }
+        } else {
+          val num = parseNum(v)
+          if (num == 0u64 && v != b"0") { usage(err); return 2u8 }
+          if (a == b"-j") { tasks = num } else { maxDepth = num + 1u64 }
+        }
+      } else { usage(err); return 2u8 }
+    } else { paths.push(a) }
+  }
+  val userTasks = tasks > 0u64
+  val ncpus = workerCount(args)
+  val defW = if (ncpus == 0u64) { 1u64 } else if (ncpus > 32u64) { 32u64 } else { ncpus }
+  val workers = if (userTasks) { if (tasks > 32u64) { 32u64 } else { tasks } } else { defW }
+  // where paths start: the file system root when CLEVER_ROOT is `/` (absolute paths, parent
+  // ignore files), else the current directory
+  val rootEnv = args.env(b"CLEVER_ROOT") ?: Bytes()
+  val atSlash = rootEnv == b"/"
+  var cwd = Bytes()
+  if (atSlash) { cwd = args.env(b"PWD") ?: Bytes() }
+  var globalIg = Bytes()
+  if (atSlash && (opts & (O_NOIGNORE | O_NOVCS | O_NOGLOBAL)) == 0u64) {
+    var gpath = Bytes()
+    val xdg = args.env(b"XDG_CONFIG_HOME") ?: Bytes()
+    val home = args.env(b"HOME") ?: Bytes()
+    if (xdg.len > 0u64) {
+      gpath.append(xdg)
+      gpath.append(b"/git/ignore")
+    } else if (home.len > 0u64) {
+      gpath.append(home)
+      gpath.append(b"/.config/git/ignore")
+    }
+    if (gpath.len > 0u64) {
+      val gp = joinComps(pathComps(gpath), 0u64)
+      val gs = fs.fileSizeCode(gp)
+      if (gs < fsFail - 1u64 && gs > 0u64 && gs < 16777216u64) {
+        val h = fs.open(gp, 0u64)
+        if (h != 0u64) {
+          globalIg = Bytes.zeros(gs)
+          var got = 0u64
+          while (got < gs) decreases (gs - got) {
+            val r = fs.read(h, globalIg.sub(got, gs - got))
+            if (r == 0u64 || r == fsFail) { break }
+            got = got + r
+          }
+          fs.close(h)
+        }
+      }
+    }
+  }
+
+  val noPath = paths.len == 0u64
+  if (noPath) { paths.push(b".") }
+
+  // -g / -t rules are relative to the working directory
+  val globDepth = if (atSlash) { pathComps(fullPath(b".", cwd, atSlash)).len } else { 0u64 }
+
+  var ob = Bytes.zeros(OBUF_CAP + 8u64)
+  var cx = Ctx(Bytes.zeros(65536u64), Bytes.zeros(ABS_CAP + 64u64),
+    Bytes.zeros(MAX_DEPTH * 8u64 + 64u64), Bytes.zeros(ABS_CAP + 64u64),
+    Buf<Bytes>(), globalIg, Bytes.zeros(256u64), Buf<Bytes>(), rulesOf(globText, globDepth),
+    rulesOf(unanchoredLines(globText), 0u64))
+  setReg(cx, R_OPTS, opts)
+  setReg(cx, R_GFLAGS, if (globWl) { 1u64 } else { 0u64 })
+  setReg(cx, R_MAXDEPTH, maxDepth)
+  for (k in 0u64 until paths.len) {
+    val p = paths[k].share()
+    // the path from the root of the view
+    val full = fullPath(p, cwd, atSlash)
+
+    if (!atSlash && p.len > 0u64 && p[0] == 47u8) {
+      err.write(b"cleverfind: ")
+      err.write(p)
+      err.println(b": absolute paths need CLEVER_ROOT=/")
+      setReg(cx, R_ERR, 1u64)
+    } else {
+      val cs = pathComps(full)
+      val fp = joinComps(cs, 0u64)
+      val isDirArg = cs.len == 0u64 || fs.isDir(fp) == 1u64
+      if (isDirArg) {
+
+        // the display prefix: as given, then `/` (nothing for the implicit `.`)
+        var dp = Bytes()
+        if (!noPath) {
+          dp.append(p)
+          if (p.len > 0u64 && p[p.len - 1u64] != 47u8) { dp.push(47u8) }
+        }
+        cx.disp.sub(0u64, dp.len).copyFrom(dp)
+        setReg(cx, R_DISPLEN, dp.len)
+        setReg(cx, R_ABSLEN, 0u64)
+        setReg(cx, R_IGEND, 0u64)
+        cx.tgt.clear()
+        for (c in 0u64 until cs.len) { cx.tgt.push(cs[c].share()) }
+        setReg(cx, R_NTARGET, cx.tgt.len)
+        // the walk on its own view (split: this one stays for the paths after it)
+        val (fa, fb) = fs.split()
+        fs = fa
+        // a root outside the working directory (-g)
+        var inside = true
+        if (atSlash) {
+          val cwdCs = pathComps(cwd)
+          if (cs.len < cwdCs.len) { inside = false } else {
+            for (q in 0u64 until cwdCs.len) { if (cs[q] != cwdCs[q]) { inside = false } }
+          }
+        } else if (p.len >= 2u64 && p[0] == 46u8 && p[1] == 46u8) { inside = false }
+        setReg(cx, R_OUTSIDE, if (inside) { 0u64 } else { 1u64 })
+        walkRoot(fb, out, cx, ob, cx.tgt.len, workers)
+      } else {
+        val sz = fs.fileSizeCode(fp)
+
+        if (sz < fsFail - 1u64) {
+          emit(out, ob, p)
+          emitByte(out, ob, if ((opts & O_NULL) != 0u64) { 0u8 } else { 10u8 })
+          setReg(cx, R_MATCHED, 1u64)
+        } else {
+          val why = pathProblem(fs, fp, true)
+          err.write(b"cleverfind: ")
+          err.write(p)
+          err.println(why)
+          setReg(cx, R_ERR, 1u64)
+        }
+      }
+    }
+  }
+  flushOut(out, ob)
+  if (reg(cx, R_DEEP) > 0u64) {
+    err.println(b"cleverfind: directory depth limit reached")
+    return 2u8
+  }
+  for (k in 0u64 until cx.errs.len) { err.println(cx.errs[k].share()) }
+  if (reg(cx, R_ERR) != 0u64) { 2u8 } else if (reg(cx, R_MATCHED) != 0u64) { 0u8 } else { 1u8 }
+}

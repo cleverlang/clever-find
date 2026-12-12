@@ -1,0 +1,22 @@
+package cleverfind
+
+// Portable adapter for the full 43-byte record header in CleverLang 0.2.3.
+fun workerCount(args: &Args): U64 = 8u64
+fun nextBatch(fs: &mut Fs, h: U64, buf: &mut Bytes, mode: U64): U64 = fs.scanRead(h, buf)
+fun rootBatch(fs: &mut Fs, h: U64, buf: &mut Bytes, nw: U64): U64 = fs.scanRead(h, buf)
+fun childWeight(m: &Bytes, k: U64): U64 = 0u64
+
+fun readEntry(m: &Bytes, k: U64, end: U64, native: Bool): (U64, U8, U64, U64) {
+  if (k >= end || end > m.len || end - k < 43u64) { return (0u64, 0u8, 0u64, 0u64) }
+  val nl = ld16(m, k + 1u64)
+  if (nl == 0u64 || nl > end - k - 43u64) { return (0u64, 0u8, 0u64, 0u64) }
+  (k + 43u64 + nl, m[k], k + 43u64, nl)
+}
+
+fun readSmall(fs: &mut Fs, h: U64, nm: &Bytes, buf: &mut Bytes): U64 {
+  val f = fs.scanOpenFile(h, nm)
+  if (f >= fsFail - 3u64) { return fsFail }
+  val n = fs.read(f, buf.sub(0u64, 8192u64))
+  fs.close(f)
+  n
+}

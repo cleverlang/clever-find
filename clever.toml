@@ -1,0 +1,6 @@
+[package]
+name = "cleverfind"
+
+[[bin]]
+name = "cleverfind"
+entry = "src/main.clvr"

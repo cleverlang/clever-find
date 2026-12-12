@@ -1,0 +1,13 @@
+package cleverfind
+
+// Optional name projection and bulk metadata operations on the development compiler.
+fun workerCount(args: &Args): U64 = args.cpus()
+fun nextBatch(fs: &mut Fs, h: U64, buf: &mut Bytes, mode: U64): U64 =
+  if (mode == 0u64) { fs.scanReadNames(h, buf) } else { fs.scanReadSlim(h, buf, mode) }
+fun rootBatch(fs: &mut Fs, h: U64, buf: &mut Bytes, nw: U64): U64 =
+  fs.scanReadSlim(h, buf, if (nw > 4u64) { 2u64 } else { 0u64 })
+fun childWeight(m: &Bytes, k: U64): U64 = m.loadLe64(k + 3u64)
+fun readEntry(m: &Bytes, k: U64, end: U64, native: Bool): (U64, U8, U64, U64) =
+  scanNameEntry(m, k, end, native)
+fun readSmall(fs: &mut Fs, h: U64, nm: &Bytes, buf: &mut Bytes): U64 =
+  fs.scanReadFile(h, nm, buf.sub(0u64, 8192u64))

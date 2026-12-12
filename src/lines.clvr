@@ -1,0 +1,126 @@
+package cleverfind
+
+// Byte and newline scanning for ignore files and glob selectors.
+
+const NL: U64 = 10u64
+const ONES8: U64 = 0x0101010101010101u64
+const LOW7: U64 = 0x7F7F7F7F7F7F7F7Fu64
+const NLS8: U64 = 0x0A0A0A0A0A0A0A0Au64
+
+// Bit 7 of each byte of `x` that is zero, nothing else (no borrow between bytes: the add of
+// 0x7F to the low seven bits never carries out of a byte).
+fun zeroMask(x: U64): U64 = ~((((x & LOW7) +% LOW7) | x) | LOW7)
+
+// Bit 7 of each byte of `w` that is a newline.
+fun nlMask(w: U64): U64 = zeroMask(w ^ NLS8)
+
+// The newlines of a word: the mask's bits moved to bit 0 of their bytes, summed into the top
+// byte (at most 8, so no byte overflows).
+fun nlCountWord(w: U64): U64 = (((nlMask(w) >> 7) *% ONES8) >> 56)
+
+// The set bits of a word (SWAR population count).
+fun popcnt64(x0: U64): U64 {
+  val x1 = x0 -% ((x0 >> 1) & 0x5555555555555555u64)
+  val x2 = (x1 & 0x3333333333333333u64) +% ((x1 >> 2) & 0x3333333333333333u64)
+  val x3 = (x2 +% (x2 >> 4)) & 0x0F0F0F0F0F0F0F0Fu64
+  (x3 *% ONES8) >> 56
+}
+
+// The lowest set bit of `m` alone (0 for 0).
+fun lowBit(m: U64): U64 = m & (0u64 -% m)
+
+// Every bit at or below the highest set bit of `m`.
+fun smear(m: U64): U64 {
+  val a = m | (m >> 1)
+  val b = a | (a >> 2)
+  val c = b | (b >> 4)
+  val d = c | (c >> 8)
+  val e = d | (d >> 16)
+  e | (e >> 32)
+}
+
+// The highest set bit of `m` alone (0 for 0).
+fun highBit(m: U64): U64 = smear(m) ^ (smear(m) >> 1)
+
+// The byte index (0..7) of the first byte of `w` whose mask bit is in `m`, 8 when `m` is 0:
+// the bits below the lowest one, counted, over 8.
+fun firstIndexOf(m: U64): U64 = if (m == 0u64) { 8u64 } else { popcnt64(lowBit(m) -% 1u64) >> 3 }
+
+// ... of the last such byte.
+fun lastIndexOf(m: U64): U64 = if (m == 0u64) { 8u64 } else { popcnt64(highBit(m) -% 1u64) >> 3 }
+
+fun firstNlIndex(w: U64): U64 = firstIndexOf(nlMask(w))
+fun lastNlIndex(w: U64): U64 = lastIndexOf(nlMask(w))
+fun firstNulIndex(w: U64): U64 = firstIndexOf(zeroMask(w))
+
+
+// A little-endian word at `at`, 0 past the end (a guarded read: no trap).
+inline fun rd64(b: &Bytes, at: U64): U64 =
+  if (at <= b.len && b.len - at >= 8u64) { b.loadLe64(at) } else { 0u64 }
+
+// The first position in [from, to) holding byte `c`, or `to` (16 bytes a step).
+@noabort(strict)
+fun findByteIn(hay: &Bytes, from: U64, to: U64, c: U8): U64 {
+  if (from >= to || to > hay.len) { return to }
+  val v = Vec<U8, 16>.splat(c)
+  var i = from
+  while (i <= to && to - i >= 64u64) decreases (to - i) {
+    val m0 = Vec<U8, 16>.loadLe(hay, i).eq(v)
+    val m1 = Vec<U8, 16>.loadLe(hay, i + 16u64).eq(v)
+    val m2 = Vec<U8, 16>.loadLe(hay, i + 32u64).eq(v)
+    val m3 = Vec<U8, 16>.loadLe(hay, i + 48u64).eq(v)
+    if (maxLane((m0 | m1) | (m2 | m3)) != 0u8) {
+      val m = laneMask(m0) | (laneMask(m1) << 16) | (laneMask(m2) << 32) | (laneMask(m3) << 48)
+      return i +% ctz(m).toU64()
+    }
+    i = i + 64u64
+  }
+  // the rest a word at a time for the two bytes the searcher looks for (newline, NUL), with
+  // word steps; any other byte one at a time
+  if (c == 10u8 || c == 0u8) {
+    while (i <= to && to - i >= 8u64) decreases (to - i) {
+      val w = rd64(hay, i)
+      val k = if (c == 10u8) { firstNlIndex(w) } else { firstNulIndex(w) }
+      if (k < 8u64) { return i +% k }
+      i = i + 8u64
+    }
+  }
+  while (i < to && i < hay.len) decreases (to - i) {
+    if (hay[i] == c) { return i }
+    i = i + 1u64
+  }
+  to
+}
+
+// The last position in [from, to) holding byte `c`, or `to` when there is none.
+@noabort(strict)
+fun findLastByteIn(hay: &Bytes, from: U64, to: U64, c: U8): U64 {
+  if (from >= to || to > hay.len) { return to }
+  val v = Vec<U8, 16>.splat(c)
+  var e = to
+  while (e >= from && e - from >= 16u64) decreases (e) {
+    val m = laneMask(Vec<U8, 16>.loadLe(hay, e - 16u64).eq(v))
+    if (m != 0u64) { return (e - 16u64) +% (63u64 -% clz(m).toU64()) }
+    e = e - 16u64
+  }
+  if (c == 10u8) {
+    while (e >= from && e - from >= 8u64) decreases (e) {
+      val k = lastNlIndex(rd64(hay, e - 8u64))
+      if (k < 8u64) { return (e - 8u64) +% k }
+      e = e - 8u64
+    }
+  }
+  while (e > from) decreases (e) {
+    e = e - 1u64
+    if (e < hay.len && hay[e] == c) { return e }
+  }
+  to
+}
+
+// The first `\n` in hay[from, to), or `to`.
+@noabort(strict)
+fun nextNl(hay: &Bytes, from: U64, to: U64): U64 {
+  if (from >= to || to > hay.len) { return to }
+  findByteIn(hay, from, to, 10u8)
+}
+

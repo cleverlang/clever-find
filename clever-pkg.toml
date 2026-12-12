@@ -1,0 +1,6 @@
+[registry]
+license = "Apache-2.0 WITH LLVM-exception"
+name = "cleverfind"
+version = "0.1.0"
+description = "Parallel recursive file discovery with ignore files, glob filters and NUL-delimited output."
+keywords = ["cli", "files", "search"]
