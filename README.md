@@ -53,9 +53,11 @@ python3 tests/check.py out/cleverfind-direct
 
 The walker and glob matcher were adapted from CleverGrep's file-listing implementation. CleverFind has its own command-line parser and omits content search, regular expressions and decompression. Its ignore-file behavior follows conventions from Git and ripgrep, including `.gitignore`, `.ignore` and `.rgignore`. It implements a subset of common file discovery options.
 
-## Registry install
+## macOS on Apple silicon
 
-With [clever-pkg](https://github.com/cleverlang/clever-pkg) and CleverLang 0.2.3 installed, run `clever-pkg install cleverfind`.
+Download the [release archive and SHA-256 checksum](https://github.com/cleverlang/clever-find/releases/latest), verify the checksum and unpack it. The executable is in `out/`. The binary is ad hoc signed and has not been notarized. You can also build from source as described above.
+
+The registry verifier does not yet support all the I/O operations used here. This version is distributed through GitHub.
 
 ## Release measurements
 
